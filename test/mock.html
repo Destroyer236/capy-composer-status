@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en" style="font-family: ui-sans-serif; background:#101014">
+<head>
+<meta charset="utf-8" />
+<title>Capy mock</title>
+<style>
+  :root {
+    --muted-foreground: #9aa0a6;
+    --foreground: #e8eaed;
+    --popover: #1b1b1f;
+    --popover-foreground: #e8eaed;
+    --card: #17171b;
+    --radius-card: 14px;
+  }
+  html, body { height: 100%; margin: 0; }
+  body { background:#101014; color:#e8eaed; }
+  .main { display:flex; flex-direction:column; height:100vh; }
+  .thread { flex:1 1 auto; padding: 24px 48px; color:#5f6368; font-size:13px; overflow:hidden; }
+  .dock { flex:0 0 auto; padding: 0 24px 12px; display:flex; justify-content:center; }
+  .dock-inner { width:100%; max-width: 1100px; }
+  .dockbox { display:flex; flex-direction:column; }
+  .composer { width:100%; }
+  .composer-card {
+    position: relative; border:1px solid #2a2a31; border-radius: var(--radius-card);
+    background: var(--card); padding: 14px 16px 12px; box-shadow: 0 10px 30px rgba(0,0,0,.4);
+  }
+  .composer-card textarea {
+    width:100%; border:0; outline:none; resize:none; background:transparent; color:#e8eaed;
+    font: inherit; font-size:14px; line-height:1.5; height:44px;
+  }
+  .composer-tools { display:flex; align-items:center; gap:10px; margin-top:8px; }
+  .composer-tools button { background:#22222a; color:#c7c9cc; border:0; height:24px; width:24px; border-radius:6px; }
+  .spacer { flex:1 }
+  .statusrow { display:flex; align-items:center; gap:10px; padding:6px 4px 2px; color:#9aa0a6; font-size:12px; }
+  .statusrow .chip { background:#1b1b21; border-radius:6px; padding:1px 6px; }
+  .statusrow .grow { flex:1 }
+  .viewer { position:fixed; left:520px; top:36px; width:420px; z-index:5; border:1px solid #2a2a31; border-radius:10px; padding:8px; background:#15151a; }
+</style>
+</head>
+<body>
+  <div class="main" data-thread-chat="TESTTHREAD0123456789">
+    <div class="thread">
+      <p>— 模拟的会话内容（仅用于验证状态条，不是 Capy 本体）—</p>
+    </div>
+    <div class="dock">
+      <div class="dock-inner">
+        <div class="dockbox" data-slot="composer-dock">
+          <div class="composer" data-slot="composer">
+            <div class="composer-card">
+              <textarea placeholder="Ask anything, / for commands, @ for context"></textarea>
+              <div class="composer-tools">
+                <button>+</button>
+                <button>/</button>
+                <span class="spacer"></span>
+                <button>&#8635;</button>
+              </div>
+            </div>
+          </div>
+          <div class="statusrow" data-slot="composer-rail">
+            <span class="chip">DeepSeek V4.1 Flash 1M</span>
+            <span class="chip">DESKTOP-97LC8T7</span>
+            <span class="grow"></span>
+            <span class="chip">9.1M tokens</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 浮层（图片查看器）：不在 data-thread-chat 里，状态条不该挂到它上面 -->
+  <div class="viewer" data-slot="composer-dock">
+    <div class="composer" data-slot="composer">
+      <div class="composer-card" style="padding:10px 12px">
+        <textarea placeholder="Message about this image"></textarea>
+      </div>
+    </div>
+    <div class="statusrow" data-slot="composer-rail" style="padding:4px 4px 2px">
+      <span class="chip">viewer</span>
+    </div>
+  </div>
+<script>
+  // 1) 先在客户端同一个 IndexedDB 里放两条「历史事件」，验证重启后不清零
+  (function seedHistory() {
+    var J = "TESTTHREAD0123456789";
+    var T0 = Date.now();
+    var open = indexedDB.open("capy-store-v7", 1);
+    open.onupgradeneeded = function () {
+      var db = open.result;
+      ["meta", "records", "windows", "resources"].forEach(function (name) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key" });
+      });
+    };
+    open.onsuccess = function () {
+      var db = open.result;
+      var tx = db.transaction("records", "readwrite");
+      var store = tx.objectStore("records");
+      store.put({
+        key: "jam_event:org:old1",
+        table: "jam_event",
+        id: "old1",
+        base: {
+          id: "old1", jamId: J, kind: "message", state: "answered",
+          createdAt: new Date(T0 - 60000).toISOString(),
+          actor: { type: "user" }, origin: { type: "web" }, payload: { text: "更早的提问" }
+        }
+      });
+      store.put({
+        key: "jam_event:org:old2",
+        table: "jam_event",
+        id: "old2",
+        base: {
+          id: "old2", jamId: J, kind: "assistant", state: "committed",
+          createdAt: new Date(T0 - 55000).toISOString(),
+          actor: { type: "agent" }, origin: { type: "system" },
+          payload: {
+            startedAt: new Date(T0 - 58000).toISOString(),
+            usage: { inputTokens: 200, outputTokens: 50 },
+            blocks: [{ id: "h1", type: "text", text: "历史回复" }]
+          }
+        }
+      });
+      tx.oncomplete = function () { db.close(); };
+    };
+  })();
+
+  // 2) 直播通道：两条「流式增量」事件 + 工具结果 + 人类消息
+  (function liveFeed() {
+    var J = "TESTTHREAD0123456789";
+    var base = Date.now();
+
+    function iso(ms) { return new Date(ms).toISOString(); }
+
+    function assistant(id, state, chars, usage, createdAtMs, startedAtIso) {
+      var payload = { blocks: [{ id: id + "-b", type: "text", text: new Array(chars + 1).join("字") }] };
+      if (usage) payload.usage = usage;
+      if (startedAtIso) payload.startedAt = startedAtIso;
+      return {
+        id: id, jamId: J, kind: "assistant", state: state, createdAt: iso(createdAtMs),
+        actor: { type: "agent", jamId: J }, origin: { type: "system" }, payload: payload
+      };
+    }
+
+    function message(id, atMs, text, extra) {
+      return Object.assign({
+        id: id, jamId: J, kind: "message", state: "answered", createdAt: iso(atMs),
+        actor: { type: "user" }, origin: { type: "web" }, payload: { text: text }
+      }, extra || {});
+    }
+
+    var tool1 = {
+      id: "t1", jamId: J, kind: "tool_result", state: "committed", createdAt: iso(base + 100),
+      actor: { type: "system" }, origin: { type: "system" },
+      payload: { toolCallId: "call-1", isError: false, data: { duration_ms: 800 } }
+    };
+    var tool2 = {
+      id: "t2", jamId: J, kind: "tool_result", state: "committed", createdAt: iso(base + 600),
+      actor: { type: "system" }, origin: { type: "system" },
+      payload: { toolCallId: "call-2", isError: false }
+    };
+
+    function push(events) {
+      var channel = new BroadcastChannel("capy-statusbar");
+      channel.postMessage({ t: "ws", d: JSON.stringify({ frames: events }), at: Date.now() });
+      channel.close();
+    }
+
+    addEventListener("load", function () {
+      setTimeout(function () {
+        push([message("m1", base, "第一轮"), tool1, tool2, message("m2", base + 200, "改写", { payload: { text: "改写", editOf: "m0" } })]);
+        push([assistant("a1", "streaming", 80, null, base + 300, null), assistant("a2", "streaming", 20, null, base + 400, null)]);
+      }, 80);
+
+      var startedA1 = iso(base - 1000);
+      var startedA2 = iso(base - 500);
+      setTimeout(function () {
+        push([assistant("a1", "streaming", 300, null, base + 1200, null), assistant("a2", "streaming", 150, null, base + 3200, null)]);
+      }, 1200);
+      setTimeout(function () {
+        push([
+          assistant("a1", "committed", 600, { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 500 }, base + 2400, startedA1),
+          assistant("a2", "committed", 400, { outputTokens: 100 }, base + 4200, startedA2),
+          message("m3", base + 5000, "第二轮")
+        ]);
+      }, 2400);
+    });
+  })();
+</script>
+<script src="/statusbar.js"></script>
+
+</body>
+</html>

@@ -1,0 +1,108 @@
+<script>
+  // 1) 先在客户端同一个 IndexedDB 里放两条「历史事件」，验证重启后不清零
+  (function seedHistory() {
+    var J = "TESTTHREAD0123456789";
+    var T0 = Date.now();
+    var open = indexedDB.open("capy-store-v7", 1);
+    open.onupgradeneeded = function () {
+      var db = open.result;
+      ["meta", "records", "windows", "resources"].forEach(function (name) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key" });
+      });
+    };
+    open.onsuccess = function () {
+      var db = open.result;
+      var tx = db.transaction("records", "readwrite");
+      var store = tx.objectStore("records");
+      store.put({
+        key: "jam_event:org:old1",
+        table: "jam_event",
+        id: "old1",
+        base: {
+          id: "old1", jamId: J, kind: "message", state: "answered",
+          createdAt: new Date(T0 - 60000).toISOString(),
+          actor: { type: "user" }, origin: { type: "web" }, payload: { text: "更早的提问" }
+        }
+      });
+      store.put({
+        key: "jam_event:org:old2",
+        table: "jam_event",
+        id: "old2",
+        base: {
+          id: "old2", jamId: J, kind: "assistant", state: "committed",
+          createdAt: new Date(T0 - 55000).toISOString(),
+          actor: { type: "agent" }, origin: { type: "system" },
+          payload: {
+            startedAt: new Date(T0 - 58000).toISOString(),
+            usage: { inputTokens: 200, outputTokens: 50 },
+            blocks: [{ id: "h1", type: "text", text: "历史回复" }]
+          }
+        }
+      });
+      tx.oncomplete = function () { db.close(); };
+    };
+  })();
+
+  // 2) 直播通道：两条「流式增量」事件 + 工具结果 + 人类消息
+  (function liveFeed() {
+    var J = "TESTTHREAD0123456789";
+    var base = Date.now();
+
+    function iso(ms) { return new Date(ms).toISOString(); }
+
+    function assistant(id, state, chars, usage, createdAtMs, startedAtIso) {
+      var payload = { blocks: [{ id: id + "-b", type: "text", text: new Array(chars + 1).join("字") }] };
+      if (usage) payload.usage = usage;
+      if (startedAtIso) payload.startedAt = startedAtIso;
+      return {
+        id: id, jamId: J, kind: "assistant", state: state, createdAt: iso(createdAtMs),
+        actor: { type: "agent", jamId: J }, origin: { type: "system" }, payload: payload
+      };
+    }
+
+    function message(id, atMs, text, extra) {
+      return Object.assign({
+        id: id, jamId: J, kind: "message", state: "answered", createdAt: iso(atMs),
+        actor: { type: "user" }, origin: { type: "web" }, payload: { text: text }
+      }, extra || {});
+    }
+
+    var tool1 = {
+      id: "t1", jamId: J, kind: "tool_result", state: "committed", createdAt: iso(base + 100),
+      actor: { type: "system" }, origin: { type: "system" },
+      payload: { toolCallId: "call-1", isError: false, data: { duration_ms: 800 } }
+    };
+    var tool2 = {
+      id: "t2", jamId: J, kind: "tool_result", state: "committed", createdAt: iso(base + 600),
+      actor: { type: "system" }, origin: { type: "system" },
+      payload: { toolCallId: "call-2", isError: false }
+    };
+
+    function push(events) {
+      var channel = new BroadcastChannel("capy-statusbar");
+      channel.postMessage({ t: "ws", d: JSON.stringify({ frames: events }), at: Date.now() });
+      channel.close();
+    }
+
+    addEventListener("load", function () {
+      setTimeout(function () {
+        push([message("m1", base, "第一轮"), tool1, tool2, message("m2", base + 200, "改写", { payload: { text: "改写", editOf: "m0" } })]);
+        push([assistant("a1", "streaming", 80, null, base + 300, null), assistant("a2", "streaming", 20, null, base + 400, null)]);
+      }, 80);
+
+      var startedA1 = iso(base - 1000);
+      var startedA2 = iso(base - 500);
+      setTimeout(function () {
+        push([assistant("a1", "streaming", 300, null, base + 1200, null), assistant("a2", "streaming", 150, null, base + 3200, null)]);
+      }, 1200);
+      setTimeout(function () {
+        push([
+          assistant("a1", "committed", 600, { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 500 }, base + 2400, startedA1),
+          assistant("a2", "committed", 400, { outputTokens: 100 }, base + 4200, startedA2),
+          message("m3", base + 5000, "第二轮")
+        ]);
+      }, 2400);
+    });
+  })();
+</script>
+<script src="/statusbar.js"></script>
